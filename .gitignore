@@ -1,0 +1,4 @@
+/target
+manager_selftest.txt
+*.tmp
+*.bak

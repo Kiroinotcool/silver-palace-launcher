@@ -1,0 +1,103 @@
+name: Phát hành Silver Palace Launcher
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - '.github/workflows/release-launcher.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-launcher
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout mã nguồn
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Cài đặt Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Chạy unit test
+        shell: pwsh
+        run: cargo test --locked
+
+      - name: Build bản release
+        shell: pwsh
+        run: cargo build --release --locked
+
+      - name: Đóng gói và phát hành GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"(\d+\.\d+)(?:\.(\d+))?"') {
+            throw 'Không đọc được trường version trong Cargo.toml'
+          }
+          $majorMinor = $Matches[1]
+          $patch = $Matches[2]
+          $tag = if ($patch -and $patch -ne '0') { "v$majorMinor.$patch" } else { "v$majorMinor" }
+
+          $exe = 'target\release\silver-palace-launcher.exe'
+          if (-not (Test-Path $exe)) {
+            throw "Không tìm thấy file sau khi build: $exe"
+          }
+
+          $digest = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sizeKb = [Math]::Round((Get-Item $exe).Length / 1KB, 1)
+          $marker = "<!-- auto-launcher-sha256:$digest -->"
+
+          $releasesJson = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
+          $allReleases = @()
+          foreach ($page in $releasesJson) { $allReleases += $page }
+          $existing = $allReleases | Where-Object { $_.tag_name -eq $tag } | Select-Object -First 1
+
+          if ($existing -and -not $existing.draft) {
+            Write-Host "Release $tag đã được phát hành trước đó. Bỏ qua bước tạo mới."
+            exit 0
+          }
+
+          $notes = @"
+          **Silver Palace Việt Hóa Launcher $tag** (Windows x64)
+
+          Tải file ``silver-palace-launcher.exe`` trong mục **Assets** bên dưới và chạy trực tiếp.
+
+          - Tự động tải bản Việt hóa mới nhất từ ``Kiroinotcool/silver-palace-viet-hoa`` (xác thực SHA-256).
+          - Cài Việt hóa / Khôi phục tiếng Anh gốc an toàn (chặn thao tác khi game đang chạy).
+          - Dung lượng: **$sizeKb KB**
+
+          **SHA-256**
+
+          ``$digest``
+
+          $marker
+          "@
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
+
+          if (-not $existing) {
+            $target = git rev-parse HEAD
+            gh release create $tag --draft --target $target --title "Silver Palace Launcher $tag" --notes-file $notesFile
+          } else {
+            gh release edit $tag --notes-file $notesFile
+          }
+
+          gh release upload $tag $exe --clobber
+          gh release edit $tag --draft=false
+          Write-Host "Đã phát hành thành công $tag (SHA-256: $digest)"
