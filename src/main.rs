@@ -8,22 +8,26 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Mutex;
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-    InvalidateRect, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    InvalidateRect, Polygon, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, HBRUSH, HDC, HFONT,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+    BROWSEINFOW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawIconEx, GetClientRect,
     GetDlgCtrlID, GetMessageW, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, KillTimer,
@@ -39,24 +43,29 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 mod pak_update;
 
-// --- Design Tokens (Silver Palace Victorian-Noir × shadcn/ui Dark) ---
+// --- Design Tokens (Silver Palace Victorian-Noir × Obsidian Gold) ---
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
-const C_CANVAS: COLORREF = rgb(11, 15, 26);       // #0B0F1A
-const C_CARD: COLORREF = rgb(18, 24, 38);         // #121826
-const C_CARD_ALT: COLORREF = rgb(22, 30, 48);     // #161E30
-const C_INPUT_BG: COLORREF = rgb(14, 19, 32);     // #0E1320
-const C_BORDER: COLORREF = rgb(36, 46, 68);       // #242E44
-const C_GOLD: COLORREF = rgb(208, 173, 108);      // #D0AD6C
-const C_GOLD_HOVER: COLORREF = rgb(226, 194, 132);// #E2C284
-const C_GOLD_PRESS: COLORREF = rgb(182, 148, 86); // #B69456
-const C_GOLD_DIM: COLORREF = rgb(92, 76, 48);     // #5C4C30
+const C_CANVAS: COLORREF = rgb(9, 13, 22);        // #090D16
+const C_CARD: COLORREF = rgb(17, 23, 38);         // #111726
+const C_CARD_DEV: COLORREF = rgb(14, 20, 33);     // #0E1421
+const C_CARD_ALT: COLORREF = rgb(22, 31, 51);     // #161F33
+const C_INPUT_BG: COLORREF = rgb(12, 17, 29);     // #0C111D
+const C_BORDER: COLORREF = rgb(34, 45, 69);       // #222D45
+const C_BORDER_HI: COLORREF = rgb(52, 68, 102);   // #344466
+const C_GOLD: COLORREF = rgb(212, 175, 106);      // #D4AF6A
+const C_GOLD_HOVER: COLORREF = rgb(229, 197, 133);// #E5C585
+const C_GOLD_PRESS: COLORREF = rgb(184, 147, 79); // #B8934F
+const C_GOLD_DIM: COLORREF = rgb(98, 80, 48);     // #625030
+const C_BLUE_ACCENT: COLORREF = rgb(72, 130, 214);// #4882D6
 const C_TEXT: COLORREF = rgb(241, 244, 250);      // #F1F4FA
-const C_TEXT_SUB: COLORREF = rgb(146, 160, 186);  // #92A0BA
-const C_TEXT_DARK: COLORREF = rgb(13, 17, 28);    // #0D111C
+const C_TEXT_SUB: COLORREF = rgb(142, 158, 186);  // #8E9EBA
+const C_TEXT_MUTED: COLORREF = rgb(104, 120, 148);// #687894
+const C_TEXT_DARK: COLORREF = rgb(11, 15, 24);    // #0B0F18
 
+const APP_VERSION: &str = "v1.1";
 const PAK_NAME: &str = "pakchunk99999-ViMod-WindowsClient_99_P.pak";
 const LOADER_DLL: &str = "xinput1_4.dll";
 const DEFAULT_GAME_DIR: &str = r"C:\Program Files\SilverPalaceLauncherGlobal\Silver Palace";
@@ -69,9 +78,12 @@ const ID_BTN_OCR: isize = 204;
 const ID_BTN_REFRESH: isize = 205;
 const ID_BTN_UID: isize = 206;
 const ID_BTN_UPDATE: isize = 207;
+const ID_BTN_BROWSE: isize = 208;
 const ID_EDIT_LOG: isize = 301;
 const TIMER_AUTOCLOSE: usize = 99;
 const TIMER_PAK_UPDATE: usize = 100;
+const EM_SETSEL: u32 = 0x00B1;
+const EM_SCROLLCARET: u32 = 0x00B7;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ModState {
@@ -93,12 +105,13 @@ struct StatusSnapshot {
 struct AppHandles {
     edit_path: HWND,
     edit_log: HWND,
-    btn_hwnds: [(isize, HWND); 7],
+    btn_hwnds: [(isize, HWND); 8],
     hovered_btn: Option<isize>,
     icon_hdr: HICON,
     brush_input: HBRUSH,
     font_ui: HFONT,
     font_btn: HFONT,
+    font_btn_sm: HFONT,
     font_mono: HFONT,
     status: Option<StatusSnapshot>,
     log_text: String,
@@ -162,6 +175,39 @@ fn find_project_file(rel: &str) -> Option<PathBuf> {
     }
     let cwd = PathBuf::from(rel);
     if cwd.exists() { Some(cwd) } else { None }
+}
+
+fn browse_for_game_folder(hwnd: HWND) -> Option<PathBuf> {
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let title = HSTRING::from("Chọn thư mục cài game Silver Palace (chứa thư mục con SilverPalace)");
+        let mut display = [0u16; MAX_PATH as usize];
+        let bi = BROWSEINFOW {
+            hwndOwner: hwnd,
+            pszDisplayName: windows::core::PWSTR(display.as_mut_ptr()),
+            lpszTitle: PCWSTR(title.as_ptr()),
+            ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+            ..Default::default()
+        };
+        let pidl = SHBrowseForFolderW(&bi);
+        let picked = if !pidl.is_null() {
+            let mut path_buf = [0u16; MAX_PATH as usize];
+            let ok = SHGetPathFromIDListW(pidl, &mut path_buf).as_bool();
+            CoTaskMemFree(Some(pidl.cast()));
+            if ok {
+                let len = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+                Some(PathBuf::from(String::from_utf16_lossy(&path_buf[..len])))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if com_ok {
+            CoUninitialize();
+        }
+        picked
+    }
 }
 
 fn is_game_client_running() -> bool {
@@ -242,7 +288,7 @@ fn install_translation(game_dir: &Path, mod_win64: &Path, bk_dir: &Path, game_ru
     let src_pak = mod_win64.join(PAK_NAME);
     let src_dll = mod_win64.join(LOADER_DLL);
     if !src_pak.exists() {
-        return Err(OpError::Message("Chưa có file .pak mới. Hãy bấm 'Đồng bộ & Build lại .pak' trước.".into()));
+        return Err(OpError::Message("Chưa có file .pak cục bộ. Hãy tải từ GitHub hoặc bấm 'Đồng Bộ & Build .pak' trước.".into()));
     }
 
     let _ = fs::create_dir_all(bk_dir);
@@ -325,6 +371,19 @@ fn request_elevated_action(hwnd: HWND, flag: &str, game_dir: &Path) -> Result<()
     }
 }
 
+fn invalidate_button(id: isize) {
+    let target = APP
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|a| a.btn_hwnds.iter().find(|(i, _)| *i == id).map(|(_, h)| *h));
+    if let Some(h) = target {
+        unsafe {
+            let _ = InvalidateRect(Some(h), None, false);
+        }
+    }
+}
+
 fn start_pak_update(hwnd: HWND, game_dir: PathBuf) -> Result<(), String> {
     let (sender, result) = mpsc::channel();
     let target = game_dir.clone();
@@ -338,6 +397,7 @@ fn start_pak_update(hwnd: HWND, game_dir: PathBuf) -> Result<(), String> {
         return Err(format!("Không thể bắt đầu cập nhật file .pak: {err}"));
     }
     APP.lock().unwrap().as_mut().unwrap().pending_update = Some(PendingPakUpdate { game_dir, result });
+    invalidate_button(ID_BTN_UPDATE);
     Ok(())
 }
 
@@ -354,6 +414,7 @@ fn finish_pak_update(hwnd: HWND) {
         guard.as_mut().unwrap().pending_update = None;
         (game_dir, result)
     };
+    invalidate_button(ID_BTN_UPDATE);
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_PAK_UPDATE);
         match result {
@@ -382,6 +443,8 @@ fn rebuild_pak_from_ui() -> Result<String, String> {
             root.join(r"combat_gear_l10n\localize_combat_and_gear.py"),
             root.join(r"hilbert_hotel_l10n\localize_hilbert_hotel.py"),
             root.join(r"motive_l10n\localize_motives.py"),
+            root.join(r"char_tags_l10n\localize_char_tags.py"),
+            root.join(r"minigames_l10n\localize_minigames_and_hilbert.py"),
         ];
         for step in &pipeline {
             if step.exists() {
@@ -392,6 +455,8 @@ fn rebuild_pak_from_ui() -> Result<String, String> {
             }
         }
         let latest_json = [
+            root.join(r"minigames_l10n\textmap_vi_minigames.json"),
+            root.join(r"char_tags_l10n\textmap_vi_char_tags.json"),
             root.join(r"motive_l10n\textmap_vi_motives.json"),
             root.join(r"hilbert_hotel_l10n\textmap_vi_hilbert.json"),
             root.join(r"combat_gear_l10n\textmap_vi_combat_gear.json"),
@@ -427,7 +492,7 @@ fn rebuild_pak_from_ui() -> Result<String, String> {
     if !status.success() {
         return Err(format!("Đóng gói .pak thất bại (exit={:?})", status.code()));
     }
-    Ok("Đã đồng bộ trọn bộ UI, Chuyên Án 1, Combat/Trang Bị, Khách Sạn Hilbert & Động Cơ vào .pak.".into())
+    Ok("Đã đồng bộ trọn bộ bản dịch và đóng gói lại .pak thành công.".into())
 }
 
 fn get_edit_text(hwnd: HWND) -> String {
@@ -461,6 +526,9 @@ fn append_log(hwnd: HWND, line: &str) {
     };
     set_win_text(edit_log, &full);
     unsafe {
+        let end = GetWindowTextLengthW(edit_log) as usize;
+        SendMessageW(edit_log, EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize)));
+        SendMessageW(edit_log, EM_SCROLLCARET, None, None);
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
@@ -488,7 +556,7 @@ fn refresh_status(hwnd: HWND) -> StatusSnapshot {
     snap
 }
 
-// --- Canvas & shadcn-style Drawing Primitives ---
+// --- Canvas & Victorian-Noir Drawing Primitives ---
 
 unsafe fn draw_rounded_box(hdc: HDC, l: i32, t: i32, r: i32, b: i32, rad: i32, fill: COLORREF, border: COLORREF, pen_w: i32) {
     let br = CreateSolidBrush(fill);
@@ -507,6 +575,45 @@ unsafe fn draw_text_line(hdc: HDC, text: &str, l: i32, t: i32, r: i32, b: i32, c
     let mut rc = RECT { left: l, top: t, right: r, bottom: b };
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     DrawTextW(hdc, &mut wide, &mut rc, windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(flags));
+}
+
+unsafe fn draw_fallback_crest(hdc: HDC, x: i32, y: i32, size: i32) {
+    draw_rounded_box(hdc, x, y, x + size, y + size, 10, rgb(18, 25, 42), C_GOLD_DIM, 1);
+    let cx = x + size / 2;
+    let cy = y + size / 2;
+    let r = size / 2 - 7;
+    let pts = [
+        POINT { x: cx, y: cy - r },
+        POINT { x: cx + r, y: cy },
+        POINT { x: cx, y: cy + r },
+        POINT { x: cx - r, y: cy },
+    ];
+    let br = CreateSolidBrush(C_GOLD);
+    let pen = CreatePen(PS_SOLID, 1, C_GOLD_HOVER);
+    let ob = SelectObject(hdc, br.into());
+    let op = SelectObject(hdc, pen.into());
+    let _ = Polygon(hdc, &pts);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    let _ = DeleteObject(br.into());
+    let _ = DeleteObject(pen.into());
+
+    let inner = r / 2 - 1;
+    let ipts = [
+        POINT { x: cx, y: cy - inner },
+        POINT { x: cx + inner, y: cy },
+        POINT { x: cx, y: cy + inner },
+        POINT { x: cx - inner, y: cy },
+    ];
+    let ibr = CreateSolidBrush(C_CARD);
+    let ipen = CreatePen(PS_SOLID, 1, C_CARD);
+    let ob2 = SelectObject(hdc, ibr.into());
+    let op2 = SelectObject(hdc, ipen.into());
+    let _ = Polygon(hdc, &ipts);
+    SelectObject(hdc, ob2);
+    SelectObject(hdc, op2);
+    let _ = DeleteObject(ibr.into());
+    let _ = DeleteObject(ipen.into());
 }
 
 unsafe fn draw_badge(hdc: HDC, font: HFONT, x: i32, y: i32, w: i32, h: i32, text: &str, bg: COLORREF, border: COLORREF, dot: COLORREF, fg: COLORREF) {
@@ -530,87 +637,124 @@ unsafe fn draw_badge(hdc: HDC, font: HFONT, x: i32, y: i32, w: i32, h: i32, text
 unsafe fn draw_metric_card(hdc: HDC, f_lbl: HFONT, f_val: HFONT, x: i32, y: i32, w: i32, h: i32, label: &str, value: &str, val_color: COLORREF) {
     draw_rounded_box(hdc, x, y, x + w, y + h, 10, C_CARD_ALT, C_BORDER, 1);
     let of = SelectObject(hdc, f_lbl.into());
-    draw_text_line(hdc, label, x + 14, y + 10, x + w - 12, y + 28, C_TEXT_SUB, DT_LEFT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+    draw_text_line(hdc, label, x + 14, y + 8, x + w - 10, y + 25, C_TEXT_SUB, DT_LEFT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
     SelectObject(hdc, f_val.into());
-    draw_text_line(hdc, value, x + 14, y + 32, x + w - 12, y + 58, val_color, DT_LEFT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+    draw_text_line(hdc, value, x + 14, y + 26, x + w - 10, y + h - 4, val_color, DT_LEFT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
     SelectObject(hdc, of);
 }
 
 unsafe fn draw_owner_button(dis: &DRAWITEMSTRUCT) {
     let id = dis.CtlID as isize;
     let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
-    let (hovered, font_btn) = {
+    let (hovered, updating, font_btn, font_btn_sm) = {
         let g = APP.lock().unwrap();
         let h = g.as_ref().is_some_and(|a| a.hovered_btn == Some(id));
+        let u = g.as_ref().is_some_and(|a| a.pending_update.is_some());
         let f = g.as_ref().map(|a| a.font_btn).unwrap_or_default();
-        (h, f)
+        let fs = g.as_ref().map(|a| a.font_btn_sm).unwrap_or_default();
+        (h, u, f, fs)
     };
 
-    let (fill, border, fg, label) = match id {
+    // Match host card background so rounded corners blend cleanly
+    let host_bg = match id {
+        ID_BTN_UPDATE | ID_BTN_INSTALL | ID_BTN_RESTORE => C_CARD,
+        ID_BTN_REBUILD | ID_BTN_UID | ID_BTN_OCR => C_CARD_DEV,
+        _ => C_CANVAS,
+    };
+
+    let (fill, border, fg, label, use_sm) = match id {
+        ID_BTN_UPDATE => {
+            if updating {
+                (
+                    rgb(46, 36, 18),
+                    C_GOLD_DIM,
+                    C_GOLD_HOVER,
+                    "Đang kiểm tra & tải bản .pak mới nhất từ GitHub...",
+                    false,
+                )
+            } else {
+                (
+                    if pressed { C_GOLD_PRESS } else if hovered { C_GOLD_HOVER } else { C_GOLD },
+                    C_GOLD_HOVER,
+                    C_TEXT_DARK,
+                    "Cập Nhật Bản Việt Hóa Mới Nhất Từ GitHub (.pak)",
+                    false,
+                )
+            }
+        }
         ID_BTN_INSTALL => (
-            if pressed { C_GOLD_PRESS } else if hovered { C_GOLD_HOVER } else { C_GOLD },
-            C_GOLD_HOVER,
-            C_TEXT_DARK,
-            "Cài Bản Dịch Việt Hóa (.pak)",
+            if pressed { rgb(14, 48, 36) } else if hovered { rgb(22, 68, 52) } else { rgb(16, 54, 41) },
+            if hovered { rgb(52, 211, 153) } else { rgb(34, 134, 92) },
+            rgb(134, 239, 192),
+            "Cài Bản Dịch Cục Bộ (.pak)",
+            false,
         ),
         ID_BTN_RESTORE => (
-            if pressed { rgb(20, 27, 44) } else if hovered { rgb(34, 46, 72) } else { rgb(24, 32, 52) },
-            if hovered { rgb(82, 104, 148) } else { rgb(52, 66, 96) },
+            if pressed { rgb(20, 27, 44) } else if hovered { rgb(34, 46, 72) } else { rgb(24, 33, 54) },
+            if hovered { rgb(92, 114, 160) } else { C_BORDER_HI },
             C_TEXT,
             "Khôi Phục Bản Gốc Tiếng Anh",
+            false,
         ),
         ID_BTN_REBUILD => (
-            if pressed { rgb(18, 24, 38) } else if hovered { rgb(28, 38, 60) } else { C_CARD },
-            if hovered { rgb(72, 88, 122) } else { C_BORDER },
+            if pressed { rgb(18, 25, 40) } else if hovered { rgb(30, 41, 64) } else { C_CARD_ALT },
+            if hovered { rgb(82, 102, 144) } else { C_BORDER },
             rgb(214, 224, 240),
-            "Đồng Bộ UI/Event & Build Lại .pak",
-        ),
-        ID_BTN_UPDATE => (
-            if pressed { rgb(18, 24, 38) } else if hovered { rgb(28, 38, 60) } else { C_CARD },
-            if hovered { C_GOLD_DIM } else { C_BORDER },
-            C_TEXT,
-            "Cập nhật .pak từ GitHub",
-        ),
-        ID_BTN_OCR => (
-            if pressed { rgb(16, 30, 52) } else if hovered { rgb(24, 48, 82) } else { rgb(17, 34, 58) },
-            if hovered { rgb(72, 134, 224) } else { rgb(43, 91, 158) },
-            rgb(164, 206, 255),
-            "Mở OCR Overlay (An Toàn 0-Mod)",
+            "Đồng Bộ & Build .pak",
+            true,
         ),
         ID_BTN_UID => {
             if uid_hidden() {
                 (
-                    if pressed { rgb(14, 44, 34) } else if hovered { rgb(20, 62, 48) } else { rgb(16, 50, 38) },
+                    if pressed { rgb(14, 44, 34) } else if hovered { rgb(20, 62, 48) } else { rgb(15, 48, 37) },
                     if hovered { rgb(52, 211, 153) } else { rgb(34, 130, 88) },
                     rgb(110, 231, 183),
-                    "Che UID: ĐANG BẬT (bấm để tắt)",
+                    "Che UID: ĐANG BẬT",
+                    true,
                 )
             } else {
                 (
-                    if pressed { rgb(20, 27, 44) } else if hovered { rgb(34, 46, 72) } else { rgb(24, 32, 52) },
-                    if hovered { rgb(82, 104, 148) } else { rgb(52, 66, 96) },
+                    if pressed { rgb(20, 27, 44) } else if hovered { rgb(34, 46, 72) } else { C_CARD_ALT },
+                    if hovered { rgb(82, 104, 148) } else { C_BORDER },
                     C_TEXT_SUB,
-                    "Che UID: ĐANG TẮT (bấm để bật)",
+                    "Che UID: ĐANG TẮT",
+                    true,
                 )
             }
         }
+        ID_BTN_OCR => (
+            if pressed { rgb(15, 30, 52) } else if hovered { rgb(24, 48, 82) } else { rgb(17, 35, 60) },
+            if hovered { rgb(86, 148, 236) } else { rgb(46, 98, 168) },
+            rgb(164, 206, 255),
+            "Mở OCR Overlay",
+            true,
+        ),
+        ID_BTN_BROWSE => (
+            if pressed { rgb(22, 31, 50) } else if hovered { rgb(34, 46, 72) } else { C_CARD_ALT },
+            if hovered { C_GOLD_DIM } else { C_BORDER_HI },
+            C_TEXT,
+            "Chọn...",
+            true,
+        ),
         ID_BTN_REFRESH => (
             if pressed { rgb(20, 28, 44) } else if hovered { rgb(32, 42, 66) } else { C_CARD_ALT },
             if hovered { C_GOLD_DIM } else { C_BORDER },
-            C_TEXT,
+            C_TEXT_SUB,
             "Làm mới",
+            true,
         ),
-        _ => (C_CARD, C_BORDER, C_TEXT, ""),
+        _ => (C_CARD, C_BORDER, C_TEXT, "", true),
     };
 
     let rc = dis.rcItem;
-    let bg = CreateSolidBrush(C_CANVAS);
+    let bg = CreateSolidBrush(host_bg);
     FillRect(dis.hDC, &rc, bg);
     let _ = DeleteObject(bg.into());
 
     draw_rounded_box(dis.hDC, rc.left, rc.top, rc.right, rc.bottom, 10, fill, border, 1);
     let _ = SetBkMode(dis.hDC, TRANSPARENT);
-    let of = SelectObject(dis.hDC, font_btn.into());
+    let f = if use_sm { font_btn_sm } else { font_btn };
+    let of = SelectObject(dis.hDC, f.into());
     draw_text_line(
         dis.hDC,
         label,
@@ -626,7 +770,7 @@ unsafe fn draw_owner_button(dis: &DRAWITEMSTRUCT) {
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        WM_ERASEBKGND => LRESULT(1), // handled via double-buffered WM_PAINT
+        WM_ERASEBKGND => LRESULT(1),
         WM_TIMER => {
             if wparam.0 == TIMER_AUTOCLOSE {
                 let _ = DestroyWindow(hwnd);
@@ -638,7 +782,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_SETCURSOR => {
             let target = HWND(wparam.0 as *mut _);
             let ctrl_id = GetDlgCtrlID(target) as isize;
-            let is_btn = matches!(ctrl_id, ID_BTN_INSTALL | ID_BTN_RESTORE | ID_BTN_REBUILD | ID_BTN_OCR | ID_BTN_REFRESH | ID_BTN_UID | ID_BTN_UPDATE);
+            let is_btn = matches!(
+                ctrl_id,
+                ID_BTN_INSTALL | ID_BTN_RESTORE | ID_BTN_REBUILD | ID_BTN_OCR | ID_BTN_REFRESH | ID_BTN_UID | ID_BTN_UPDATE | ID_BTN_BROWSE
+            );
             let new_hover = if is_btn { Some(ctrl_id) } else { None };
             let to_repaint = {
                 let mut g = APP.lock().unwrap();
@@ -687,7 +834,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let id = (wparam.0 & 0xFFFF) as isize;
             let updating = APP.lock().unwrap().as_ref().is_some_and(|app| app.pending_update.is_some());
             if updating && matches!(id, ID_BTN_INSTALL | ID_BTN_RESTORE | ID_BTN_UPDATE) {
-                append_log(hwnd, "[Cập nhật] Đang kiểm tra hoặc tải file .pak từ GitHub.");
+                append_log(hwnd, "[Cập nhật] Đang kiểm tra hoặc tải file .pak từ GitHub...");
                 return LRESULT(0);
             }
             let game_dir = {
@@ -698,6 +845,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     .unwrap_or_else(|| PathBuf::from(DEFAULT_GAME_DIR))
             };
             match id {
+                ID_BTN_BROWSE => {
+                    if let Some(picked) = browse_for_game_folder(hwnd) {
+                        let edit_path = APP.lock().unwrap().as_ref().map(|a| a.edit_path);
+                        if let Some(ep) = edit_path {
+                            set_win_text(ep, &picked.to_string_lossy());
+                        }
+                        let s = refresh_status(hwnd);
+                        append_log(hwnd, &format!("[Thư mục] Đã chọn: {} ({:?})", picked.display(), s.state));
+                    }
+                }
                 ID_BTN_UPDATE => match start_pak_update(hwnd, game_dir) {
                     Ok(()) => append_log(hwnd, "[Cập nhật] Đang kiểm tra bản .pak mới nhất trên GitHub..."),
                     Err(err) => append_log(hwnd, &format!("[Lỗi] {err}")),
@@ -716,7 +873,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             let msg = "Game Silver Palace đang chạy! Vui lòng tắt game hoàn toàn trước khi cài bản dịch.";
                             append_log(hwnd, &format!("[Khóa an toàn] {msg}"));
                             let h = HSTRING::from(msg);
-                            MessageBoxW(Some(hwnd), PCWSTR(h.as_ptr()), w!("Silver Palace Manager"), MB_OK | MB_ICONWARNING);
+                            MessageBoxW(Some(hwnd), PCWSTR(h.as_ptr()), w!("Silver Palace Launcher"), MB_OK | MB_ICONWARNING);
                         }
                         Err(OpError::PermissionDenied) => {
                             append_log(hwnd, "[UAC] Đang yêu cầu quyền Administrator để ghi vào Program Files...");
@@ -742,7 +899,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             let msg = "Game Silver Palace đang chạy! Vui lòng tắt game hoàn toàn trước khi khôi phục bản gốc.";
                             append_log(hwnd, &format!("[Khóa an toàn] {msg}"));
                             let h = HSTRING::from(msg);
-                            MessageBoxW(Some(hwnd), PCWSTR(h.as_ptr()), w!("Silver Palace Manager"), MB_OK | MB_ICONWARNING);
+                            MessageBoxW(Some(hwnd), PCWSTR(h.as_ptr()), w!("Silver Palace Launcher"), MB_OK | MB_ICONWARNING);
                         }
                         Err(OpError::PermissionDenied) => {
                             append_log(hwnd, "[UAC] Đang yêu cầu quyền Administrator để khôi phục bản gốc...");
@@ -759,7 +916,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                 }
                 ID_BTN_REBUILD => {
-                    append_log(hwnd, "[Build] Đang đồng bộ 277 mục UI/Event & đóng gói lại .pak...");
+                    append_log(hwnd, "[Build] Đang đồng bộ trọn bộ bản dịch & đóng gói lại .pak...");
                     match rebuild_pak_from_ui() {
                         Ok(m) => {
                             append_log(hwnd, &format!("[OK] {m}"));
@@ -773,12 +930,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     match set_uid_hidden(now) {
                         Ok(()) => {
                             append_log(hwnd, &format!(
-                                "[Che UID] Đã {} che UID. Bấm 'Đồng Bộ & Build Lại .pak' rồi 'Cài Bản Dịch' (tắt game) để áp dụng.",
+                                "[Che UID] Đã {} che UID. Bấm 'Đồng Bộ & Build .pak' rồi cài lại để áp dụng.",
                                 if now { "BẬT" } else { "TẮT" }
                             ));
-                            if let Some(h) = APP.lock().unwrap().as_ref().and_then(|a| a.btn_hwnds.iter().find(|(i, _)| *i == ID_BTN_UID).map(|(_, h)| *h)) {
-                                let _ = InvalidateRect(Some(h), None, false);
-                            }
+                            invalidate_button(ID_BTN_UID);
                         }
                         Err(e) => append_log(hwnd, &format!("[Lỗi] Không lưu được cài đặt Che UID: {e}")),
                     }
@@ -793,7 +948,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             Err(e) => append_log(hwnd, &format!("[Lỗi] Không mở được OCR Overlay: {e}")),
                         }
                     } else {
-                        append_log(hwnd, "[Lỗi] Không tìm thấy silver-palace-ocr.exe.");
+                        append_log(hwnd, "[Lỗi] Không tìm thấy silver-palace-ocr.exe cạnh Launcher.");
                     }
                 }
                 _ => {}
@@ -807,7 +962,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let _ = GetClientRect(hwnd, &mut rc);
             let (w, h) = (rc.right, rc.bottom);
 
-            // Double-buffered paint for zero flicker
             let mem_dc = CreateCompatibleDC(Some(hdc));
             let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
             let old_bmp = SelectObject(mem_dc, mem_bmp.into());
@@ -822,8 +976,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let f_sec = CreateFontW(13, 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_SWISS.0) as u32, w!("Segoe UI"));
             let f_val = CreateFontW(17, 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_SWISS.0) as u32, w!("Segoe UI"));
 
-            // 1. Hero Header Card with subtle Victorian Gold top accent
-            draw_rounded_box(mem_dc, 20, 16, w - 20, 92, 12, C_CARD, C_BORDER, 1);
+            // 1. Hero Header Card with top Victorian Gold accent & built-in crest fallback
+            draw_rounded_box(mem_dc, 20, 16, w - 20, 94, 12, C_CARD, C_BORDER, 1);
             let gold_bar = CreateSolidBrush(C_GOLD);
             FillRect(mem_dc, &RECT { left: 32, top: 16, right: w - 32, bottom: 18 }, gold_bar);
             let _ = DeleteObject(gold_bar.into());
@@ -834,64 +988,91 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             };
             if !icon_hdr.0.is_null() {
                 let _ = DrawIconEx(mem_dc, 36, 36, icon_hdr, 38, 38, 0, None, DI_NORMAL);
+            } else {
+                draw_fallback_crest(mem_dc, 36, 36, 38);
             }
-            let of = SelectObject(mem_dc, f_hero.into());
-            draw_text_line(mem_dc, "SILVER PALACE · VIỆT HÓA MANAGER", 86, 31, w - 36, 56, C_GOLD, DT_LEFT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
-            SelectObject(mem_dc, f_sub.into());
-            draw_text_line(mem_dc, "Quản lý bản dịch Chuyên Án / UI (.pak) & khôi phục bản gốc thủ công — Nhẹ 480 KB", 86, 58, w - 36, 78, C_TEXT_SUB, DT_LEFT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
 
-            // 2. Game Path Section Label + Recessed Input Frame
+            let of = SelectObject(mem_dc, f_hero.into());
+            draw_text_line(mem_dc, "SILVER PALACE · VIỆT HÓA LAUNCHER", 88, 30, w - 98, 54, C_GOLD, DT_LEFT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+
+            // Version pill badge
+            draw_rounded_box(mem_dc, w - 88, 31, w - 34, 53, 10, rgb(42, 34, 18), C_GOLD_DIM, 1);
+            SelectObject(mem_dc, f_sec.into());
+            draw_text_line(mem_dc, APP_VERSION, w - 88, 31, w - 34, 53, C_GOLD_HOVER, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+
+            SelectObject(mem_dc, f_sub.into());
+            draw_text_line(mem_dc, "Cập nhật .pak từ GitHub Releases · Cài đặt & khôi phục bản gốc tiếng Anh an toàn", 88, 58, w - 34, 78, C_TEXT_SUB, DT_LEFT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+
+            // 2. Game Path Section + Recessed Input Frame
             SelectObject(mem_dc, f_sec.into());
             draw_text_line(mem_dc, "THƯ MỤC CÀI GAME", 22, 106, 260, 124, C_TEXT_SUB, DT_LEFT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
-            draw_rounded_box(mem_dc, 20, 128, w - 126, 162, 8, C_INPUT_BG, C_BORDER, 1);
+            draw_rounded_box(mem_dc, 20, 128, w - 216, 162, 8, C_INPUT_BG, C_BORDER, 1);
 
-            // 3. Status Overview Card (Badges + 3-column Metric Cards)
-            draw_rounded_box(mem_dc, 20, 176, w - 20, 312, 12, C_CARD, C_BORDER, 1);
+            // 3. System Status Overview Card
+            draw_rounded_box(mem_dc, 20, 174, w - 20, 308, 12, C_CARD, C_BORDER, 1);
             SelectObject(mem_dc, f_sec.into());
-            draw_text_line(mem_dc, "TRẠNG THÁI HỆ THỐNG", 36, 190, 260, 208, C_TEXT_SUB, DT_LEFT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+            draw_text_line(mem_dc, "TRẠNG THÁI HỆ THỐNG", 36, 186, 280, 204, C_TEXT_SUB, DT_LEFT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+            SelectObject(mem_dc, f_sub.into());
+            draw_text_line(mem_dc, "Nguồn: Kiroinotcool/silver-palace-viet-hoa", w - 340, 186, w - 36, 204, C_TEXT_MUTED, DT_RIGHT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
 
             if let Some(st) = snap {
                 let (b_txt, b_bg, b_bd, b_dot, b_fg) = match st.state {
                     ModState::VietnameseInstalled => (
                         "Đang cài Việt Hóa (.pak)",
-                        rgb(14, 44, 34), rgb(34, 130, 88), rgb(52, 211, 153), rgb(110, 231, 183),
+                        rgb(13, 44, 34), rgb(30, 122, 86), rgb(52, 211, 153), rgb(110, 231, 183),
                     ),
                     ModState::StockEnglish => (
                         "Bản gốc Tiếng Anh (Sạch)",
-                        rgb(16, 36, 64), rgb(50, 110, 196), rgb(96, 165, 250), rgb(147, 197, 253),
+                        rgb(16, 35, 62), rgb(47, 103, 184), rgb(96, 165, 250), rgb(147, 197, 253),
                     ),
                     ModState::PartialOrModified => (
-                        "Cài dở dang (Thiếu file)",
-                        rgb(56, 38, 14), rgb(180, 120, 32), rgb(251, 191, 36), rgb(253, 224, 132),
+                        "Thiếu file (Cài dở dang)",
+                        rgb(51, 36, 12), rgb(179, 119, 30), rgb(251, 191, 36), rgb(253, 224, 132),
                     ),
                     ModState::GameDirMissing => (
-                        "Không tìm thấy thư mục game",
-                        rgb(56, 18, 24), rgb(185, 52, 68), rgb(248, 113, 113), rgb(252, 165, 165),
+                        "Chưa tìm thấy thư mục game",
+                        rgb(51, 18, 25), rgb(180, 52, 68), rgb(248, 113, 113), rgb(252, 165, 165),
                     ),
                 };
-                draw_badge(mem_dc, f_sec, 36, 212, 240, 26, b_txt, b_bg, b_bd, b_dot, b_fg);
+                draw_badge(mem_dc, f_sec, 36, 210, 272, 26, b_txt, b_bg, b_bd, b_dot, b_fg);
 
                 let (g_txt, g_bg, g_bd, g_dot, g_fg) = if st.game_running {
-                    ("Game đang CHẠY (Khóa thao tác)", rgb(54, 18, 26), rgb(185, 52, 68), rgb(248, 113, 113), rgb(252, 165, 165))
+                    ("Game đang CHẠY · Đã khóa thao tác", rgb(51, 18, 25), rgb(180, 52, 68), rgb(248, 113, 113), rgb(252, 165, 165))
                 } else {
-                    ("Game đã TẮT (Sẵn sàng)", rgb(16, 42, 34), rgb(34, 130, 88), rgb(52, 211, 153), rgb(110, 231, 183))
+                    ("Game đã TẮT · Sẵn sàng thao tác", rgb(13, 44, 34), rgb(30, 122, 86), rgb(52, 211, 153), rgb(110, 231, 183))
                 };
-                draw_badge(mem_dc, f_sec, 286, 212, 248, 26, g_txt, g_bg, g_bd, g_dot, g_fg);
+                draw_badge(mem_dc, f_sec, 318, 210, 272, 26, g_txt, g_bg, g_bd, g_dot, g_fg);
 
                 let inst_val = st.installed_pak_bytes.map(|b| format!("{:.2} MB", b as f64 / 1_048_576.0)).unwrap_or_else(|| "Bản gốc EN".into());
-                let built_val = st.built_pak_bytes.map(|b| format!("{:.2} MB", b as f64 / 1_048_576.0)).unwrap_or_else(|| "Chưa build".into());
+                let built_val = st.built_pak_bytes.map(|b| format!("{:.2} MB", b as f64 / 1_048_576.0)).unwrap_or_else(|| "Chưa có".into());
                 let bk_val = if st.has_backup { "Đã bảo vệ" } else { "Chưa có" };
 
-                let cw = (w - 92) / 3;
-                draw_metric_card(mem_dc, f_sub, f_val, 36, 246, cw, 54, "File .pak trong game", &inst_val, C_TEXT);
-                draw_metric_card(mem_dc, f_sub, f_val, 36 + cw + 10, 246, cw, 54, "Bản build sẵn sàng", &built_val, C_GOLD);
-                draw_metric_card(mem_dc, f_sub, f_val, 36 + (cw + 10) * 2, 246, cw, 54, "Bản sao lưu gốc", bk_val, if st.has_backup { rgb(110, 231, 183) } else { C_TEXT_SUB });
+                let mw = (w - 92) / 3;
+                draw_metric_card(mem_dc, f_sub, f_val, 36, 246, mw, 50, "File .pak trong game", &inst_val, C_TEXT);
+                draw_metric_card(mem_dc, f_sub, f_val, 36 + mw + 10, 246, mw, 50, "Bản build cục bộ", &built_val, C_GOLD);
+                draw_metric_card(mem_dc, f_sub, f_val, 36 + (mw + 10) * 2, 246, w - 36 - (36 + (mw + 10) * 2), 50, "Sao lưu bản gốc", bk_val, if st.has_backup { rgb(110, 231, 183) } else { C_TEXT_SUB });
             }
 
-            // 4. Activity Log Frame
+            // 4. Group 1 Card — Người chơi (Cập nhật & Cài đặt)
+            draw_rounded_box(mem_dc, 20, 320, w - 20, 446, 12, C_CARD, C_BORDER, 1);
+            let stripe_gold = CreateSolidBrush(C_GOLD);
+            FillRect(mem_dc, &RECT { left: 21, top: 332, right: 24, bottom: 434 }, stripe_gold);
+            let _ = DeleteObject(stripe_gold.into());
             SelectObject(mem_dc, f_sec.into());
-            draw_text_line(mem_dc, "NHẬT KÝ THAO TÁC", 22, 466, 240, 484, C_TEXT_SUB, DT_LEFT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
-            draw_rounded_box(mem_dc, 20, 488, w - 20, h - 18, 10, C_INPUT_BG, C_BORDER, 1);
+            draw_text_line(mem_dc, "NGƯỜI CHƠI · CẬP NHẬT & CÀI ĐẶT", 36, 330, 380, 348, C_GOLD, DT_LEFT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+
+            // 5. Group 2 Card — Công cụ nâng cao (Đóng gói & Hỗ trợ)
+            draw_rounded_box(mem_dc, 20, 458, w - 20, 536, 12, C_CARD_DEV, C_BORDER, 1);
+            let stripe_blue = CreateSolidBrush(C_BLUE_ACCENT);
+            FillRect(mem_dc, &RECT { left: 21, top: 470, right: 24, bottom: 524 }, stripe_blue);
+            let _ = DeleteObject(stripe_blue.into());
+            SelectObject(mem_dc, f_sec.into());
+            draw_text_line(mem_dc, "CÔNG CỤ NÂNG CAO · ĐÓNG GÓI & HỖ TRỢ", 36, 468, 420, 486, C_TEXT_SUB, DT_LEFT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+
+            // 6. Activity Log Frame
+            SelectObject(mem_dc, f_sec.into());
+            draw_text_line(mem_dc, "NHẬT KÝ HOẠT ĐỘNG", 22, 548, 260, 566, C_TEXT_SUB, DT_LEFT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+            draw_rounded_box(mem_dc, 20, 570, w - 20, h - 16, 10, C_INPUT_BG, C_BORDER, 1);
 
             SelectObject(mem_dc, of);
             let _ = DeleteObject(f_hero.into());
@@ -908,10 +1089,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_DESTROY => {
             let _ = KillTimer(Some(hwnd), TIMER_AUTOCLOSE);
+            let _ = KillTimer(Some(hwnd), TIMER_PAK_UPDATE);
             if let Some(app) = APP.lock().unwrap().take() {
                 let _ = DeleteObject(app.brush_input.into());
                 let _ = DeleteObject(app.font_ui.into());
                 let _ = DeleteObject(app.font_btn.into());
+                let _ = DeleteObject(app.font_btn_sm.into());
                 let _ = DeleteObject(app.font_mono.into());
             }
             PostQuitMessage(0);
@@ -949,7 +1132,7 @@ fn main() {
             _ => pak_update::update_latest(&gd),
         };
         let (title, body, icon) = match res {
-            Ok(msg) => ("Hoàn tất — Silver Palace Manager", msg, MB_OK | MB_ICONINFORMATION),
+            Ok(msg) => ("Hoàn tất — Silver Palace Launcher", msg, MB_OK | MB_ICONINFORMATION),
             Err(OpError::GameRunning) => ("Cảnh báo", "Game đang chạy, vui lòng tắt game trước.".into(), MB_OK | MB_ICONWARNING),
             Err(OpError::PermissionDenied) => ("Lỗi quyền", "Vẫn bị từ chối quyền ghi vào thư mục game.".into(), MB_OK | MB_ICONWARNING),
             Err(OpError::Message(e)) => ("Lỗi", e, MB_OK | MB_ICONWARNING),
@@ -970,7 +1153,7 @@ fn main() {
 
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
-        let class = w!("SilverPalaceModManagerDarkWnd");
+        let class = w!("SilverPalaceLauncherDarkWnd");
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wnd_proc),
@@ -982,22 +1165,21 @@ fn main() {
         };
         RegisterClassW(&wc);
 
-        let win_w = 720;
-        let win_h = 647;
+        let win_w = 760;
+        let win_h = 740;
         let x = (GetSystemMetrics(SM_CXSCREEN) - win_w) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - win_h) / 2;
 
         let hwnd = CreateWindowExW(
             Default::default(),
             class,
-            w!("Silver Palace · Việt Hóa Manager"),
+            w!("Silver Palace · Việt Hóa Launcher v1.1"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             x, y, win_w, win_h,
             None, None, Some(hinst), None,
         )
         .expect("CreateWindowExW main failed");
 
-        // Enable native Windows 11 Immersive Dark Title Bar
         let dark_mode: i32 = 1;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -1012,19 +1194,22 @@ fn main() {
         let brush_input = CreateSolidBrush(C_INPUT_BG);
         let font_ui = CreateFontW(15, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_SWISS.0) as u32, w!("Segoe UI"));
         let font_btn = CreateFontW(15, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_SWISS.0) as u32, w!("Segoe UI"));
+        let font_btn_sm = CreateFontW(14, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_SWISS.0) as u32, w!("Segoe UI"));
         let font_mono = CreateFontW(13, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_SWISS.0) as u32, w!("Consolas"));
 
         let mut client = RECT::default();
         let _ = GetClientRect(hwnd, &mut client);
         let cw = client.right;
+        let ch = client.bottom;
 
+        // Game path input + Browse + Refresh
         let default_path = HSTRING::from(DEFAULT_GAME_DIR);
         let edit_path = CreateWindowExW(
             Default::default(),
             w!("EDIT"),
             PCWSTR(default_path.as_ptr()),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            30, 136, cw - 166, 20,
+            30, 136, cw - 256, 20,
             Some(hwnd),
             Some(windows::Win32::UI::WindowsAndMessaging::HMENU(ID_EDIT_PATH as *mut _)),
             Some(hinst),
@@ -1033,22 +1218,30 @@ fn main() {
         .expect("CreateWindowExW edit_path failed");
         SendMessageW(edit_path, WM_SETFONT, Some(WPARAM(font_ui.0 as usize)), Some(LPARAM(1)));
 
-        let b_refresh = create_owner_btn(hwnd, hinst, ID_BTN_REFRESH, cw - 116, 128, 96, 34);
-        let bw = (cw - 52) / 2;
-        let b_install = create_owner_btn(hwnd, hinst, ID_BTN_INSTALL, 20, 326, bw, 40);
-        let b_restore = create_owner_btn(hwnd, hinst, ID_BTN_RESTORE, 32 + bw, 326, bw, 40);
-        let b_rebuild = create_owner_btn(hwnd, hinst, ID_BTN_REBUILD, 20, 374, bw, 38);
-        let b_ocr = create_owner_btn(hwnd, hinst, ID_BTN_OCR, 32 + bw, 374, bw, 38);
-        let b_update = create_owner_btn(hwnd, hinst, ID_BTN_UPDATE, 20, 422, bw, 36);
-        let b_uid = create_owner_btn(hwnd, hinst, ID_BTN_UID, 32 + bw, 422, bw, 36);
+        let b_browse = create_owner_btn(hwnd, hinst, ID_BTN_BROWSE, cw - 208, 128, 92, 34);
+        let b_refresh = create_owner_btn(hwnd, hinst, ID_BTN_REFRESH, cw - 108, 128, 88, 34);
 
+        // Group 1 (Người chơi): Full-width Update + 2-column Install / Restore
+        let inner_w = cw - 72;
+        let b_update = create_owner_btn(hwnd, hinst, ID_BTN_UPDATE, 36, 352, inner_w, 40);
+        let bw2 = (inner_w - 10) / 2;
+        let b_install = create_owner_btn(hwnd, hinst, ID_BTN_INSTALL, 36, 400, bw2, 36);
+        let b_restore = create_owner_btn(hwnd, hinst, ID_BTN_RESTORE, 36 + bw2 + 10, 400, inner_w - bw2 - 10, 36);
+
+        // Group 2 (Công cụ nâng cao): 3-column Build / Che UID / OCR
+        let bw3 = (inner_w - 20) / 3;
+        let b_rebuild = create_owner_btn(hwnd, hinst, ID_BTN_REBUILD, 36, 490, bw3, 36);
+        let b_uid = create_owner_btn(hwnd, hinst, ID_BTN_UID, 36 + bw3 + 10, 490, bw3, 36);
+        let b_ocr = create_owner_btn(hwnd, hinst, ID_BTN_OCR, 36 + (bw3 + 10) * 2, 490, inner_w - 2 * (bw3 + 10), 36);
+
+        // Activity log console
         let edit_log = CreateWindowExW(
             Default::default(),
             w!("EDIT"),
             w!(""),
             WS_CHILD | WS_VISIBLE | WS_VSCROLL
                 | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE((ES_MULTILINE | ES_READONLY) as u32),
-            30, 498, cw - 60, client.bottom - 526,
+            30, 578, cw - 60, (ch - 602).max(60),
             Some(hwnd),
             Some(windows::Win32::UI::WindowsAndMessaging::HMENU(ID_EDIT_LOG as *mut _)),
             Some(hinst),
@@ -1068,12 +1261,14 @@ fn main() {
                 (ID_BTN_REFRESH, b_refresh),
                 (ID_BTN_UID, b_uid),
                 (ID_BTN_UPDATE, b_update),
+                (ID_BTN_BROWSE, b_browse),
             ],
             hovered_btn: None,
             icon_hdr,
             brush_input,
             font_ui,
             font_btn,
+            font_btn_sm,
             font_mono,
             status: None,
             log_text: String::new(),
@@ -1081,14 +1276,15 @@ fn main() {
         });
 
         let snap = refresh_status(hwnd);
-        append_log(hwnd, &format!("[Sẵn sàng] Thư mục sao lưu: {}", backup_dir().display()));
+        append_log(hwnd, &format!("[Sẵn sàng] Silver Palace Việt Hóa Launcher {APP_VERSION}"));
+        append_log(hwnd, &format!("[Sao lưu] {}", backup_dir().display()));
         append_log(hwnd, &format!("[Trạng thái] {:?} | Game đang chạy: {}", snap.state, snap.game_running));
 
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
 
         if let Some(report_path) = self_test_report {
             let report = format!(
-                "self_test=ok\nstate={:?}\ngame_running={}\ninstalled_pak_bytes={:?}\nbuilt_pak_bytes={:?}\nhas_backup={}\n",
+                "self_test=ok\nversion={APP_VERSION}\nstate={:?}\ngame_running={}\ninstalled_pak_bytes={:?}\nbuilt_pak_bytes={:?}\nhas_backup={}\n",
                 snap.state, snap.game_running, snap.installed_pak_bytes, snap.built_pak_bytes, snap.has_backup
             );
             let _ = fs::write(report_path, report);
